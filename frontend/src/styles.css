@@ -2720,6 +2720,98 @@ summary:focus-visible {
   font-size: 8px;
   color: var(--muted);
 }
+.thumb-genuine-tag {
+  padding: 2px 6px;
+  border-radius: 999px;
+  border: 1px solid rgba(52, 211, 153, 0.45);
+  background: rgba(52, 211, 153, 0.16);
+  color: var(--green);
+  font-family: 'JetBrains Mono', monospace;
+  font-size: 8px;
+  font-weight: 700;
+  letter-spacing: 0.4px;
+}
+.genuine-id-panel {
+  margin-top: 10px;
+  padding: 10px 12px;
+  border-radius: 9px;
+  border: 1px solid rgba(52, 211, 153, 0.28);
+  background: rgba(52, 211, 153, 0.06);
+}
+.genuine-id-panel.winner-neither {
+  border-color: rgba(248, 113, 113, 0.35);
+  background: rgba(248, 113, 113, 0.06);
+}
+.genuine-id-panel.winner-tie {
+  border-color: rgba(251, 191, 36, 0.35);
+  background: rgba(251, 191, 36, 0.06);
+}
+.genuine-id-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.genuine-id-head small {
+  font-family: 'JetBrains Mono', monospace;
+  font-size: 9px;
+  color: var(--muted);
+}
+.genuine-id-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 8px;
+  border-radius: 999px;
+  font-family: 'JetBrains Mono', monospace;
+  font-size: 10px;
+  font-weight: 700;
+}
+.genuine-id-badge.ok {
+  background: rgba(52, 211, 153, 0.16);
+  color: var(--green);
+  border: 1px solid rgba(52, 211, 153, 0.35);
+}
+.genuine-id-badge.warn {
+  background: rgba(251, 191, 36, 0.16);
+  color: var(--amber);
+  border: 1px solid rgba(251, 191, 36, 0.35);
+}
+.genuine-id-badge.bad {
+  background: rgba(248, 113, 113, 0.16);
+  color: var(--red);
+  border: 1px solid rgba(248, 113, 113, 0.35);
+}
+.genuine-id-panel p {
+  margin: 6px 0 0;
+  font-size: 11px;
+  line-height: 1.5;
+  color: var(--text-secondary);
+}
+.genuine-top-callout {
+  margin-top: 10px;
+  padding: 12px 14px;
+  border-radius: 10px;
+  border: 1px solid rgba(52, 211, 153, 0.38);
+  background: rgba(52, 211, 153, 0.08);
+}
+.genuine-top-callout-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.genuine-top-callout-head strong {
+  font-size: 13px;
+  color: #ecfdf5;
+}
+.genuine-top-callout p {
+  margin: 6px 0 0;
+  font-size: 12px;
+  line-height: 1.55;
+  color: #c6f6e4;
+}
 
 .empty-tab-box {
   margin-top: 10px;

@@ -244,8 +244,13 @@ def validate_document_specs(
                 findings.append({"severity": "review", "title": f"Invalid Aadhaar VID Checksum ({vid})", "detail": f"Official 16-digit Virtual IDs use the Verhoeff check-digit algorithm; '{vid}' failed verification."})
 
         # AI-Generated / Hallucinated Script Artifact Check on Aadhaar
-        cjk_hits = re.findall(r"[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]", raw_text or "")
-        if cjk_hits:
+        # Filter out RapidOCR's known Devanagari->CJK transliteration artifact on bilingual label lines
+        non_label_lines = [
+            ln for ln in (raw_text or "").splitlines()
+            if not re.search(r"d\s*[o0]\s*b|yob|year\s*of\s*birth|male|female|transgender|father|husband|address|uidai|\bvid\b", ln, re.I)
+        ]
+        cjk_hits = re.findall(r"[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]", "\n".join(non_label_lines))
+        if len(cjk_hits) >= 3:
             findings.append({
                 "severity": "review",
                 "title": "Non-Indian / hallucinated script glyphs detected",
@@ -258,7 +263,7 @@ def validate_document_specs(
             try:
                 txt = str(item[1]).strip()
                 conf = float(item[2]) if len(item) > 2 else 1.0
-                if conf < 0.60 and len(txt) >= 4 and not re.search(r"^(dob|vid|male|female|india)$", txt, re.I):
+                if conf < 0.60 and len(txt) >= 4 and not re.search(r"^(dob|vid|male|female|india)$", txt, re.I) and not (re.search(r"[\u0900-\u097f]", txt) and conf >= 0.45):
                     gibberish.append(f"'{txt}' ({int(conf * 100)}%)")
             except Exception:
                 continue
@@ -269,8 +274,8 @@ def validate_document_specs(
                 "detail": f"Multiple low-confidence unrecognizable text fragments were found ({', '.join(gibberish[:4])}), which frequently indicates AI-generated or poorly altered regional/header text.",
             })
 
-        # Mandatory Front-Side Anchor Check
-        if not is_back_slot and not re.search(r"government\s*of\s*india|uidai|unique\s*identification", normalized, re.I):
+        # Mandatory Front-Side Anchor Check (supports English or Hindi Aadhaar headers)
+        if not is_back_slot and not re.search(r"government\s*of\s*india|uidai|unique\s*identification|भारत\s*सरकार|भारतीय\s*विशिष्ट", normalized, re.I):
             findings.append({
                 "severity": "review",
                 "title": "Missing official UIDAI / Government of India header",
@@ -316,7 +321,7 @@ def validate_document_specs(
                                 "detail": f"PAN 5th character '{surname_initial}' matches holder surname '{words[-1]}'.",
                             })
 
-        if not re.search(r"income\s*tax\s*department|permanent\s*account\s*number", normalized, re.I):
+        if not re.search(r"income\s*tax\s*department|permanent\s*account\s*number|आयकर\s*विभाग|स्थायी\s*खाता", normalized, re.I):
             findings.append({"severity": "review", "title": "Missing Income Tax Department anchor", "detail": "Official PAN cards must display 'INCOME TAX DEPARTMENT' / 'PERMANENT ACCOUNT NUMBER'."})
 
     # 4. Passport Nit-Pick Rules (ICAO 9303 TD3 + MRZ)

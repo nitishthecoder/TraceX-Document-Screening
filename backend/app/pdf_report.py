@@ -278,6 +278,19 @@ def build_screening_pdf(report: dict[str, Any]) -> bytes:
         draw_wrapped(fitz.Rect(box.x0 + 10.0, box.y0 + 7.0, box.x1 - 10.0, box.y1 - 5.0), f"All Clear: {ok_txt}", fontsize=8.8, color=(0.02, 0.37, 0.27))
         state["y"] += ok_h + 8.0
 
+    g_notice = report.get("genuine_id_notice")
+    if g_notice:
+        gn_title = f"[{g_notice.get('badge', 'GENUINE ID')}] {g_notice.get('title', '')}"
+        gn_detail = str(g_notice.get("detail") or "")
+        gn_h = _text_block_h(font_bold, gn_title, CONTENT_W - 20.0, 9.0) + _text_block_h(font_reg, gn_detail, CONTENT_W - 20.0, 8.2) + 18.0
+        ensure_space(gn_h + 8.0)
+        gbox = fitz.Rect(MARGIN, state["y"], PAGE_W - MARGIN, state["y"] + gn_h)
+        state["page"].draw_rect(gbox, color=(0.06, 0.72, 0.51), fill=(0.92, 0.99, 0.96), width=0.9)
+        th = _text_block_h(font_bold, gn_title, CONTENT_W - 20.0, 9.0)
+        draw_wrapped(fitz.Rect(gbox.x0 + 10.0, gbox.y0 + 7.0, gbox.x1 - 10.0, gbox.y0 + 7.0 + th + 2.0), gn_title, bold=True, fontsize=9.0, color=(0.02, 0.37, 0.27))
+        draw_wrapped(fitz.Rect(gbox.x0 + 10.0, gbox.y0 + 9.0 + th, gbox.x1 - 10.0, gbox.y1 - 5.0), gn_detail, fontsize=8.2, color=(0.06, 0.28, 0.20))
+        state["y"] += gn_h + 8.0
+
     # ── Section 2: Analyzed Documents ────────────────────────────────────────
     documents = report.get("documents") or []
     section_heading(f"2. Analyzed Documents ({len(documents)})", min_content_h=145.0)
@@ -395,10 +408,13 @@ def build_screening_pdf(report: dict[str, Any]) -> bytes:
                 f"{c['field']}: {c.get('previous') or '-'} -> {c.get('current') or '-'}"
                 for c in (m.get("field_comparisons") or []) if c.get("status") == "changed"
             )
+            ga = m.get("genuine_assessment") or {}
+            ga_line = f"[{ga['tag']}] {ga['summary']}" if ga.get("tag") else ""
+            detail_text = " | ".join(part for part in (diffs or "No field changes detected", ga_line) if part)
             h_rows.append([
                 {"text": f"{m.get('filename')} vs {m.get('previous_filename')}", "sub": f"Record {str(m.get('previous_screening_id', ''))[:8]}"},
                 {"text": str(m.get("status") or "").replace("_", " ").upper(), "sub": f"{fsim} · {vsim}", "bold": True},
-                {"text": diffs or "No field changes detected"},
+                {"text": detail_text},
             ])
         draw_table([("Comparison", 155.0), ("Result", 125.0), ("Details", CONTENT_W - 280.0)], h_rows)
 

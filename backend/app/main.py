@@ -87,7 +87,14 @@ def _historical_document_context(limit: int = 200) -> list[dict]:
         report = json.loads(row["report_json"])
         documents = report.get("documents", [])
         missing_hashes = {doc.get("sha256") for doc in documents if doc.get("sha256") and not doc.get("visual_hash")}
-        missing_faces = {doc.get("sha256") for doc in documents if doc.get("sha256") and not doc.get("face_profile")}
+        missing_faces = {
+            doc.get("sha256")
+            for doc in documents
+            if doc.get("sha256")
+            and not (isinstance(doc.get("face_profile"), dict) and doc["face_profile"].get("embedding"))
+            and doc.get("expect_portrait", True)
+            and "back" not in str(doc.get("slot_label") or "").lower()
+        }
         need_disk = missing_hashes | missing_faces
         stored_hashes = {}
         stored_faces = {}
@@ -106,13 +113,25 @@ def _historical_document_context(limit: int = 200) -> list[dict]:
                     continue
         for document in documents:
             digest = document.get("sha256")
+            is_back = not document.get("expect_portrait", True) or "back" in str(document.get("slot_label") or "").lower()
             visual_hash = document.get("visual_hash") or stored_hashes.get(digest)
-            face_profile = document.get("face_profile") or stored_faces.get(digest)
+            existing_fp = document.get("face_profile")
+            face_profile = None if is_back else (stored_faces.get(digest) or existing_fp)
             history.append({
                 "screening_id": row["id"], "created_at": row["created_at"],
                 "filename": document.get("filename", "Previous document"), "sha256": digest,
+                "slot_label": document.get("slot_label", ""),
+                "expect_portrait": document.get("expect_portrait", True),
+                "document_type": document.get("document_type", ""),
                 "visual_hash": visual_hash, "face_profile": face_profile,
                 "extracted_fields": document.get("extracted_fields", {}),
+                "field_validation": document.get("field_validation", []),
+                "font_analysis": document.get("font_analysis", {}),
+                "qr_verification": document.get("qr_verification", {}),
+                "findings": [
+                    {"severity": f.get("severity"), "title": f.get("title")}
+                    for f in (document.get("findings") or [])
+                ],
                 "text_preview": document.get("text_preview", ""),
             })
             if len(history) >= limit:

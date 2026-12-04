@@ -12,6 +12,7 @@ import urllib.request
 import xml.etree.ElementTree as ET
 import zlib
 from datetime import datetime, timezone
+from difflib import SequenceMatcher
 from pathlib import Path
 from typing import Any, Callable
 
@@ -36,7 +37,67 @@ except ImportError:
     cv2 = np = None
 
 _ocr_engine = None
+_yunet_detector = None
+_sface_recognizer = None
 MAX_PDF_PAGES = 3
+MODELS_DIR = Path(__file__).resolve().parent / "models"
+YUNET_MODEL_PATH = MODELS_DIR / "face_detection_yunet_2023mar.onnx"
+SFACE_MODEL_PATH = MODELS_DIR / "face_recognition_sface_2021dec.onnx"
+DEVANAGARI_REC_PATH = MODELS_DIR / "devanagari_rec.onnx"
+DEVANAGARI_DICT_PATH = MODELS_DIR / "devanagari_dict.txt"
+SFACE_COSINE_MATCH = 0.363  # OpenCV Zoo SFace official verified match threshold
+
+
+def _pick_bilingual_line(txt_en: str, conf_en: float, txt_hi: str, conf_hi: float) -> tuple[str, float]:
+    """Select the cleaner recognition between multilingual Latin/CJK and Devanagari (Hindi+English) heads."""
+    has_deva = bool(re.search(r"[\u0900-\u097f]", txt_hi))
+    has_cjk_en = bool(re.search(r"[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]", txt_en))
+    if has_deva and conf_hi >= 0.55:
+        return txt_hi, conf_hi
+    if has_cjk_en and txt_hi.strip() and conf_hi >= 0.50:
+        return txt_hi, conf_hi
+    if "<" in txt_en and conf_en >= 0.55:
+        return txt_en, conf_en
+    if conf_hi >= conf_en + 0.02:
+        return txt_hi, conf_hi
+    if " " in txt_hi and " " not in txt_en and conf_hi >= conf_en - 0.05:
+        return txt_hi, conf_hi
+    return (txt_en, conf_en) if conf_en >= conf_hi else (txt_hi, conf_hi)
+
+
+class _BilingualOCR:
+    """Runs a single text-box detection pass and arbitrates between English and Hindi/Devanagari recognizers."""
+
+    def __init__(self, primary: Any, hindi: Any | None):
+        self.primary = primary
+        self.hindi = hindi
+
+    def __call__(self, img_content: Any, **kwargs) -> tuple[Any, Any]:
+        if self.hindi is None:
+            return self.primary(img_content, **kwargs)
+        try:
+            img = self.primary.load_img(img_content)
+            raw_h, raw_w = img.shape[:2]
+            img, ratio_h, ratio_w = self.primary.preprocess(img)
+            op_record: dict[str, Any] = {"preprocess": {"ratio_h": ratio_h, "ratio_w": ratio_w}}
+            img, op_record = self.primary.maybe_add_letterbox(img, op_record)
+            dt_boxes, det_elapse = self.primary.auto_text_det(img)
+            if dt_boxes is None:
+                return None, None
+            crops = self.primary.get_crop_img_list(img, dt_boxes)
+            cls_res, cls_elapse = None, 0.0
+            if self.primary.use_cls:
+                crops, cls_res, cls_elapse = self.primary.text_cls(crops)
+            rec_en, el_en = self.primary.text_rec(crops)
+            rec_hi, el_hi = self.hindi.text_rec(crops)
+            merged_rec = []
+            for idx, (txt_en, conf_en) in enumerate(rec_en):
+                txt_hi, conf_hi = rec_hi[idx] if idx < len(rec_hi) else ("", 0.0)
+                merged_rec.append(_pick_bilingual_line(str(txt_en), float(conf_en), str(txt_hi), float(conf_hi)))
+            origin_boxes = self.primary._get_origin_points(dt_boxes, op_record, raw_h, raw_w)
+            return self.primary.get_final_res(origin_boxes, cls_res, merged_rec, det_elapse, cls_elapse, el_en + el_hi)
+        except Exception:
+            return self.primary(img_content, **kwargs)
 
 
 def _get_ocr():
@@ -44,8 +105,97 @@ def _get_ocr():
     if RapidOCR is None:
         return None
     if _ocr_engine is None:
-        _ocr_engine = RapidOCR()
+        primary = RapidOCR()
+        hindi = None
+        try:
+            MODELS_DIR.mkdir(parents=True, exist_ok=True)
+            hi_urls = {
+                DEVANAGARI_REC_PATH: "https://huggingface.co/xberg-io/paddleocr-onnx-models/resolve/main/rec/devanagari/model.onnx",
+                DEVANAGARI_DICT_PATH: "https://huggingface.co/xberg-io/paddleocr-onnx-models/resolve/main/rec/devanagari/dict.txt",
+            }
+            for target_path, url in hi_urls.items():
+                if not target_path.exists() or target_path.stat().st_size < 100:
+                    req = urllib.request.Request(url, headers={"User-Agent": "TraceX/1.0"})
+                    target_path.write_bytes(urllib.request.urlopen(req, timeout=20).read())
+            if DEVANAGARI_REC_PATH.exists() and DEVANAGARI_DICT_PATH.exists():
+                hindi = RapidOCR(rec_model_path=str(DEVANAGARI_REC_PATH), rec_keys_path=str(DEVANAGARI_DICT_PATH))
+        except Exception:
+            hindi = None
+        _ocr_engine = _BilingualOCR(primary, hindi) if hindi is not None else primary
     return _ocr_engine
+
+
+def _get_face_models():
+    """Load OpenCV YuNet face detector and SFace 128-D recognizer lazily."""
+    global _yunet_detector, _sface_recognizer
+    if cv2 is None or not hasattr(cv2, "FaceDetectorYN") or not hasattr(cv2, "FaceRecognizerSF"):
+        return None, None
+    if _yunet_detector is not None and _sface_recognizer is not None:
+        return _yunet_detector, _sface_recognizer
+    try:
+        MODELS_DIR.mkdir(parents=True, exist_ok=True)
+        model_urls = {
+            YUNET_MODEL_PATH: "https://github.com/opencv/opencv_zoo/raw/main/models/face_detection_yunet/face_detection_yunet_2023mar.onnx",
+            SFACE_MODEL_PATH: "https://github.com/opencv/opencv_zoo/raw/main/models/face_recognition_sface/face_recognition_sface_2021dec.onnx",
+        }
+        for target_path, url in model_urls.items():
+            if not target_path.exists() or target_path.stat().st_size < 10_000:
+                urllib.request.urlretrieve(url, str(target_path))
+        _yunet_detector = cv2.FaceDetectorYN.create(str(YUNET_MODEL_PATH), "", (320, 320), 0.52, 0.3, 5000)
+        _sface_recognizer = cv2.FaceRecognizerSF.create(str(SFACE_MODEL_PATH), "")
+        return _yunet_detector, _sface_recognizer
+    except Exception:
+        return None, None
+
+
+def _detect_primary_face_yunet(bgr: Any):
+    """Detect primary face + 5 landmarks in BGR image using YuNet, returning full-res row or None."""
+    detector, _ = _get_face_models()
+    if detector is None or np is None or bgr is None or bgr.size == 0:
+        return None
+    try:
+        h, w = bgr.shape[:2]
+        if h < 24 or w < 24:
+            return None
+        scale = min(1.0, 1280.0 / max(h, w))
+        if scale < 1.0:
+            det_w, det_h = max(32, int(round(w * scale))), max(32, int(round(h * scale)))
+            det_img = cv2.resize(bgr, (det_w, det_h), interpolation=cv2.INTER_AREA)
+        else:
+            det_w, det_h = w, h
+            det_img = bgr
+        detector.setInputSize((det_w, det_h))
+        _, faces = detector.detect(det_img)
+        if faces is None or len(faces) == 0:
+            return None
+        img_area = max(1.0, float(w * h))
+        candidates = []
+        for row in faces:
+            scaled = row.copy()
+            if scale < 1.0:
+                scaled[:14] = scaled[:14] / scale
+            fw, fh, fscore = float(scaled[2]), float(scaled[3]), float(scaled[14])
+            if fscore >= 0.52 and fw >= 18 and fh >= 18:
+                candidates.append(scaled)
+        if not candidates:
+            return None
+        portrait_sized = [f for f in candidates if (float(f[2]) * float(f[3])) / img_area <= 0.55]
+        pool = portrait_sized or candidates
+        return max(pool, key=lambda f: float(f[2]) * float(f[3]) * (float(f[14]) ** 2))
+    except Exception:
+        return None
+
+
+def _is_face_upright(face_row: Any) -> bool:
+    """Use YuNet's 5 landmarks (eyes above mouth, horizontal eye span > vertical tilt) to verify upright orientation."""
+    try:
+        dx_eyes = abs(float(face_row[6]) - float(face_row[4]))
+        dy_eyes = abs(float(face_row[7]) - float(face_row[5]))
+        eye_y = (float(face_row[5]) + float(face_row[7])) * 0.5
+        mouth_y = (float(face_row[11]) + float(face_row[13])) * 0.5
+        return dx_eyes > dy_eyes * 1.15 and mouth_y > eye_y + dx_eyes * 0.25
+    except Exception:
+        return True
 
 
 def _render_pages(content: bytes, suffix: str) -> list[Any]:
@@ -210,9 +360,9 @@ def _looks_upside_down(output: Any, img_h: int) -> bool:
             pts = np.array(item[0], dtype=np.float32)
             cy = float(np.mean(pts[:, 1])) / img_h
             txt = str(item[1]).lower()
-            if re.search(r"government|uidai|income\s*tax|republic\s*of\s*india|driving\s*licen", txt):
+            if re.search(r"government|uidai|income\s*tax|republic\s*of\s*india|driving\s*licen|भारत\s*सरकार|आयकर\s*विभाग|भारतीय\s*विशिष्ट", txt):
                 header_ys.append(cy)
-            elif re.search(r"\bvid\b|mera\s*aadhaa?r|p<[a-z]{3}", txt):
+            elif re.search(r"\bvid\b|mera\s*aadhaa?r|मेरा\s*आधार|p<[a-z]{3}", txt):
                 footer_ys.append(cy)
         except Exception:
             continue
@@ -343,15 +493,19 @@ def _text_similarity(first: str, second: str) -> float:
     return len(left & right) / len(left | right)
 
 
-def _extract_fields(text: str) -> dict[str, str]:
+def _extract_fields(text: str, is_back_side: bool = False) -> dict[str, str]:
     fields: dict[str, str] = {}
     lines = [re.sub(r"\s+", " ", line).strip(" \t|:") for line in text.splitlines()]
     lines = [line for line in lines if line]
     normalized = " ".join(lines)
+    back_only = is_back_side or (
+        bool(re.search(r"\baddress\b|पता|1947|help@uidai", normalized, re.I))
+        and not bool(re.search(r"\b(?:d\s*[o0xq]\s*[b8]|date\s+of\s+birth|yob|male|female|transgender)\b|जन्म|पुरुष|महिला", normalized, re.I))
+    )
     patterns = {
-        # OCR commonly reads the O in DOB as X or 0 on low-contrast cards (e.g. DXB).
-        "date_of_birth": r"\b(?:date\s+of\s+birth|birth\s+date|d\s*[o0xq]\s*[b8]|yob)\b\s*[:\-]?\s*(\d{1,2}[./-]\d{1,2}[./-]\d{2,4}|\d{4}[./-]\d{1,2}[./-]\d{1,2}|(?:19|20)\d{2})",
-        "expiry_date": r"\b(?:expiry|expires|valid\s+(?:until|till|upto)|date\s+of\s+expiry)\s*[:\-]?\s*(\d{1,2}[./-]\d{1,2}[./-]\d{2,4}|\d{4}[./-]\d{1,2}[./-]\d{1,2})",
+        # OCR commonly reads the O in DOB as X or 0 on low-contrast cards (e.g. DXB), plus Hindi labels.
+        "date_of_birth": r"(?:date\s+of\s+birth|birth\s+date|जन्म\s*(?:तिथि|तारीख|वर्ष)|d\s*[o0xq]\s*[b8]|yob)\s*[:\-/]?\s*(\d{1,2}[./-]\d{1,2}[./-]\d{2,4}|\d{4}[./-]\d{1,2}[./-]\d{1,2}|(?:19|20)\d{2})",
+        "expiry_date": r"(?:expiry|expires|valid\s+(?:until|till|upto)|date\s+of\s+expiry|समाप्ति\s*तिथि)\s*[:\-]?\s*(\d{1,2}[./-]\d{1,2}[./-]\d{2,4}|\d{4}[./-]\d{1,2}[./-]\d{1,2})",
         "address": r"\baddress\s*[:\-]?\s*(.+?)(?=\s+(?:date of birth|dob|nationality|gender|sex|document no|id no|passport no|expiry|valid until|vid)\b|$)",
         "nationality": r"\bnationality\s*[:\-]?\s*([A-Z][A-Za-z -]{2,30}?)(?=\s+(?:gender|sex|address|date of birth|dob|passport)\b|$)",
         "gender": r"\b(?:gender|sex)\s*[:\-]?\s*(male|female|transgender|other|m|f)\b",
@@ -363,11 +517,23 @@ def _extract_fields(text: str) -> dict[str, str]:
         if match:
             fields[field] = match.group(1).strip(" ,.-")
 
-    # Many Indian IDs print MALE / FEMALE after a slash without a "Gender:" label.
+    # Fallback to Hindi address label when English 'Address:' is absent (pure Hindi cards)
+    if "address" not in fields:
+        hi_addr = re.search(r"पता\s*[:\-]?\s*(.+?)(?=\s+(?:जन्म|पुरुष|महिला|vid|\d{4}\s*\d{4}\s*\d{4})\b|$)", normalized)
+        if hi_addr:
+            fields["address"] = hi_addr.group(1).strip(" ,.-")
+
+    # Many Indian IDs print MALE / FEMALE after a slash, or Hindi पुरुष / महिला.
     if "gender" not in fields:
         gender_match = re.search(r"(?:^|[\s/|])(MALE|FEMALE|TRANSGENDER)\b", normalized, re.I)
         if gender_match:
             fields["gender"] = gender_match.group(1).title()
+        elif re.search(r"पुरुष", normalized):
+            fields["gender"] = "Male"
+        elif re.search(r"महिला", normalized):
+            fields["gender"] = "Female"
+        elif re.search(r"ट्रांसजेंडर", normalized):
+            fields["gender"] = "Transgender"
 
     # PAN cards print a standard 10-character alphanumeric code ([A-Z]{5}[0-9]{4}[A-Z]).
     if "document_number" not in fields:
@@ -388,13 +554,13 @@ def _extract_fields(text: str) -> dict[str, str]:
             fields["document_number"] = pass_match.group(1)
 
     # Father's name (common on PAN & Driving Licence)
-    father_match = re.search(r"father'?s?\s+name\s*[:\-]?\s*([A-Za-z][A-Za-z.'’\- ]{2,40}?)(?=\s+(?:date of birth|dob|gender|sex|address|permanent|pan)\b|$)", normalized, re.I)
+    father_match = re.search(r"(?:father'?s?\s+name|पिता(?:\s+का\s+नाम)?)\s*[:\-]?\s*([A-Za-z\u0900-\u097f][A-Za-z\u0900-\u097f.'’\- ]{2,40}?)(?=\s+(?:date of birth|dob|जन्म|gender|sex|address|पता|permanent|pan)\b|$)", normalized, re.I)
     if father_match:
         fields["fathers_name"] = father_match.group(1).strip(" ,.-")
 
     # Aadhaar-style cards can print the 12-digit number without a field label.
     # Only use an isolated number when OCR also found national-ID context.
-    if "document_number" not in fields and re.search(r"aadhaar|aadhar|uidai|government\s*of\s*india|\bvid\b", normalized, re.I):
+    if "document_number" not in fields and re.search(r"aadhaar|aadhar|uidai|government\s*of\s*india|\bvid\b|आधार|भारत\s*सरकार|विशिष्ट\s*पहचान", normalized, re.I):
         for line in lines:
             number = re.fullmatch(r"(?:\d[\s-]?){11}\d", line.strip())
             if number:
@@ -428,11 +594,11 @@ def _extract_fields(text: str) -> dict[str, str]:
     # Many national ID cards print the holder's name without a "Name" label.
     # Use the surrounding ID-card anchors and neighboring DOB/gender rows to
     # distinguish a likely name from headings and other short OCR fragments.
-    if "name" not in fields:
-        anchors = re.compile(r"government of india|aadhaar|aadhar|uidai|identity card|passport|date of birth|\bd\s*[o0xq]\s*[b8]\b|\bvid\b|\bmale\b|\bfemale\b", re.I)
+    if "name" not in fields and not back_only:
+        anchors = re.compile(r"government of india|aadhaar|aadhar|uidai|identity card|passport|date of birth|\bd\s*[o0xq]\s*[b8]\b|\bvid\b|\bmale\b|\bfemale\b|भारत\s*सरकार|आधार|जन्म\s*तिथि|पुरुष|महिला", re.I)
         identity_context = bool(anchors.search(normalized))
-        excluded = re.compile(r"^(?:government|of|india|unique|identification|authority|aadhaar|aadhar|uidai|identity|card|passport|date|birth|dob|vid|male|female|sex|address|nationality|भारत|सरकार|भारत सरकार|issued|valid|license|licence)$", re.I)
-        date_line = next((i for i, line in enumerate(lines) if re.search(r"\b(?:d\s*[o0xq]\s*[b8]|date\s+of\s+birth|birth\s+date)\b", line, re.I)), len(lines))
+        excluded = re.compile(r"^(?:government|of|india|unique|identification|authority|aadhaar|aadhar|uidai|identity|card|passport|date|birth|dob|vid|male|female|sex|address|nationality|भारत|सरकार|आधार|पहचान|प्रमाण|नागरिकता|जन्म|तिथि|पुरुष|महिला|पता|मेरा|भारतीय|विशिष्ट|आयकर|विभाग|स्थायी|खाता|issued|valid|license|licence)$", re.I)
+        date_line = next((i for i, line in enumerate(lines) if re.search(r"\b(?:d\s*[o0xq]\s*[b8]|date\s+of\s+birth|birth\s+date)\b|जन्म\s*(?:तिथि|वर्ष)", line, re.I)), len(lines))
         candidates: list[tuple[int, int, str]] = []
         if identity_context:
             for index, line in enumerate(lines):
@@ -466,6 +632,14 @@ def _extract_fields(text: str) -> dict[str, str]:
         if candidates:
             _, _, candidate = max(candidates, key=lambda item: (item[0], -item[1]))
             fields["name"] = re.sub(r"(?<=[a-z])(?=[A-Z])", " ", candidate).strip()
+        elif identity_context:
+            # Pure-Hindi fallback when no English holder name appears
+            for index, line in enumerate(lines):
+                clean_hi = re.sub(r"^[^\u0900-\u097f]+|[^\u0900-\u097f ]+$", "", line).strip()
+                hi_words = clean_hi.split()
+                if 2 <= len(hi_words) <= 4 and not any(excluded.fullmatch(w) for w in hi_words) and index <= date_line:
+                    fields["name"] = clean_hi
+                    break
     return fields
 
 def _document_type(text: str, suffix: str) -> tuple[str, float]:
@@ -477,12 +651,14 @@ def _document_type(text: str, suffix: str) -> tuple[str, float]:
             (r"government\s*of\s*india", 2),
             (r"\bvid\s*[:\-]?\s*\d{4}", 2),
             (r"\b\d{4}\s?\d{4}\s?\d{4}\b", 2),
+            (r"आधार|भारत\s*सरकार|भारतीय\s*विशिष्ट|मेरा\s*आधार", 2),
         ],
         "PAN Card": [
             (r"income\s*tax\s*department", 3),
             (r"permanent\s*account\s*number", 3),
             (r"\b[a-z]{5}\d{4}[a-z]\b", 3),
             (r"govt\.?\s*of\s*india", 1),
+            (r"आयकर\s*विभाग|स्थायी\s*खाता", 3),
         ],
         "Passport": [
             (r"\bpassport\b", 3),
@@ -490,6 +666,7 @@ def _document_type(text: str, suffix: str) -> tuple[str, float]:
             (r"republic\s*of\s*india", 2),
             (r"p<[a-z]{3}", 3),
             (r"date of issue", 1),
+            (r"पासपोर्ट|भारत\s*गणराज्य", 2),
         ],
         "Driving Licence": [
             (r"driver.?s?\s*licen[cs]e", 3),
@@ -498,11 +675,13 @@ def _document_type(text: str, suffix: str) -> tuple[str, float]:
             (r"\btransport\b", 1),
             (r"\bdl\s*no\b", 2),
             (r"\b[a-z]{2}\d{2}(?:19|20)\d{2}\d{6,8}\b", 3),
+            (r"ड्राइविंग\s*लाइसेंस|परिवहन", 2),
         ],
         "Identity card": [
             (r"identity\s*card", 2),
             (r"national\s*identity", 2),
             (r"\bid\s*card\b", 2),
+            (r"पहचान\s*पत्र", 2),
         ],
     }
     scores = [(label, sum(weight for pattern, weight in patterns if re.search(pattern, body))) for label, patterns in rules.items()]
@@ -512,7 +691,20 @@ def _document_type(text: str, suffix: str) -> tuple[str, float]:
     return best[0], round(min(0.98, 0.58 + best[1] * 0.08), 2)
 
 
-def _image_integrity(pages: list[Any], suffix: str) -> list[dict[str, str]]:
+def _is_back_side_document(slot_label: str, doc_type: str, text: str) -> bool:
+    """Return True when an uploaded image represents a back side without a portrait photo."""
+    if "back" in (slot_label or "").lower():
+        return True
+    body = (text or "").lower()
+    if doc_type in {"Aadhaar Card", "Driving Licence", "Image document", "Identity card"}:
+        has_back_cues = bool(re.search(r"\baddress\b|पता|1947|help@uidai|pin\s*[:\-]?\s*\d{6}|\bcov\b|class\s+of\s+vehicle", body))
+        has_front_cues = bool(re.search(r"\b(dob|yob|year\s+of\s+birth|male|female|transgender)\b|जन्म\s*(?:तिथि|वर्ष)|पुरुष|महिला", body))
+        if has_back_cues and not has_front_cues:
+            return True
+    return False
+
+
+def _image_integrity(pages: list[Any], suffix: str, expect_portrait: bool = True) -> list[dict[str, str]]:
     if not pages or Image is None:
         return [{"severity": "info", "title": "Image analysis unavailable", "detail": "Install the image-analysis dependencies to inspect image structure."}]
     findings: list[dict[str, str]] = []
@@ -576,14 +768,27 @@ def _image_integrity(pages: list[Any], suffix: str) -> list[dict[str, str]]:
                         "detail": f"Block-level noise variance ratio is {ratio:.1f}x median across 16 zones; no strong localized splice anomaly detected.",
                     })
 
-                # Portrait photo cut/paste seam check
-                det = cv2.CascadeClassifier(str(Path(cv2.data.haarcascades) / "haarcascade_frontalface_default.xml"))
-                faces = det.detectMultiScale(gray.astype(np.uint8), 1.1, 5, minSize=(36, 36))
-                if len(faces):
-                    img_area = max(1, h * w)
-                    valid = [b for b in faces if (b[2] * b[3]) / img_area <= 0.45]
-                    if valid:
-                        fx, fy, fw, fh = [int(v) for v in max(valid, key=lambda b: b[2] * b[3])]
+                # Portrait photo cut/paste seam check (only on front/identity sides expected to contain a portrait)
+                if expect_portrait:
+                    bgr_img = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
+                    face_row = _detect_primary_face_yunet(bgr_img)
+                    chosen_box = None
+                    if face_row is not None:
+                        fx, fy, fw, fh = [int(round(v)) for v in face_row[:4]]
+                        fx, fy = max(0, fx), max(0, fy)
+                        fw, fh = min(w - fx, fw), min(h - fy, fh)
+                        if fw >= 24 and fh >= 24:
+                            chosen_box = (fx, fy, fw, fh)
+                    else:
+                        det = cv2.CascadeClassifier(str(Path(cv2.data.haarcascades) / "haarcascade_frontalface_default.xml"))
+                        faces = det.detectMultiScale(gray.astype(np.uint8), 1.1, 5, minSize=(36, 36))
+                        if len(faces):
+                            img_area = max(1, h * w)
+                            valid = [b for b in faces if (b[2] * b[3]) / img_area <= 0.45]
+                            if valid:
+                                chosen_box = tuple(int(v) for v in max(valid, key=lambda b: b[2] * b[3]))
+                    if chosen_box is not None:
+                        fx, fy, fw, fh = chosen_box
                         # Inspect noise inside face box vs surrounding margin outside face box
                         pad = max(8, int(min(fw, fh) * 0.25))
                         ox0, oy0 = max(0, fx - pad), max(0, fy - pad)
@@ -594,7 +799,7 @@ def _image_integrity(pages: list[Any], suffix: str) -> list[dict[str, str]]:
                         ring_vals = noise_map[oy0:oy1, ox0:ox1][outer_mask]
                         ring_noise = max(0.25, float(np.std(ring_vals))) if ring_vals.size else face_noise
                         seam_ratio = max(face_noise / ring_noise, ring_noise / max(0.25, face_noise))
-                        if seam_ratio > 3.6 and abs(face_noise - ring_noise) > 3.5:
+                        if seam_ratio > 3.8 and abs(face_noise - ring_noise) > 4.0:
                             findings.append({
                                 "severity": "review",
                                 "title": "Portrait photo noise mismatch (possible photo replacement)",
@@ -634,11 +839,61 @@ def _metadata_scan(content: bytes, suffix: str) -> tuple[dict[str, str], list[di
     summary = {"fields_present": list(metadata.keys())[:12], "ai_generator_markers": found}
     return summary, findings
 
-def _extract_face_profile_from_page(page: Any) -> dict[str, Any] | None:
-    """Detect the primary portrait face on a page and return compact descriptors + preview."""
+def _extract_face_profile_from_page(page: Any, try_rotations: bool = False) -> dict[str, Any] | None:
+    """Detect the primary portrait face on a page (YuNet + 128-D SFace neural embedding, with Haar fallback)."""
     if cv2 is None or np is None or Image is None:
         return None
     try:
+        _, recognizer = _get_face_models()
+        rotations = [None]
+        if try_rotations:
+            rotations.extend([Image.Transpose.ROTATE_90, Image.Transpose.ROTATE_270, Image.Transpose.ROTATE_180])
+
+        # 1. Preferred deep neural pipeline: YuNet 5-landmark detection + SFace 128-D normalized embedding
+        if recognizer is not None:
+            best_hit = None
+            for rot in rotations:
+                cand_page = page if rot is None else page.transpose(rot)
+                rgb = np.asarray(cand_page.convert("RGB"))
+                bgr = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
+                face_row = _detect_primary_face_yunet(bgr)
+                if face_row is None:
+                    continue
+                det_score = float(face_row[14])
+                upright = _is_face_upright(face_row)
+                cand_key = (1 if upright else 0, round(det_score, 4))
+                if best_hit is None or cand_key > best_hit[0]:
+                    best_hit = (cand_key, det_score, upright, cand_page, rgb, bgr, face_row)
+                if rot is None and upright and det_score >= 0.82:
+                    break
+            if best_hit is None:
+                return None
+            _, det_score, upright, _, rgb, bgr, face_row = best_hit
+            aligned = recognizer.alignCrop(bgr, face_row)
+            feat = recognizer.feature(aligned).flatten().astype("float32")
+            norm = float(np.linalg.norm(feat))
+            if norm > 1e-8:
+                feat = feat / norm
+            x, y, w, h = [int(round(v)) for v in face_row[:4]]
+            ih, iw = rgb.shape[:2]
+            mx, my = max(2, int(w * 0.14)), max(2, int(h * 0.14))
+            x0, y0 = max(0, x - mx), max(0, y - my)
+            x1, y1 = min(iw, x + w + mx), min(ih, y + h + my)
+            if x1 <= x0 or y1 <= y0:
+                return None
+            thumb = Image.fromarray(rgb[y0:y1, x0:x1]).resize((96, 96), Image.Resampling.LANCZOS)
+            buf = io.BytesIO()
+            thumb.save(buf, format="JPEG", quality=82)
+            preview = "data:image/jpeg;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
+            return {
+                "model": "sface",
+                "embedding": [round(float(v), 5) for v in feat],
+                "det_score": round(det_score, 3),
+                "upright": upright,
+                "face_preview": preview,
+            }
+
+        # 2. Fallback heuristic descriptor if ONNX models could not be loaded
         detector = cv2.CascadeClassifier(str(Path(cv2.data.haarcascades) / "haarcascade_frontalface_default.xml"))
         rgb = np.asarray(page.convert("RGB"))
         gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
@@ -647,7 +902,6 @@ def _extract_face_profile_from_page(page: Any) -> dict[str, Any] | None:
             faces = detector.detectMultiScale(gray, scaleFactor=1.08, minNeighbors=4, minSize=(28, 28))
         if len(faces) == 0:
             return None
-        # Prefer reasonably sized portrait faces rather than full-card false positives.
         img_area = max(1, rgb.shape[0] * rgb.shape[1])
         valid_faces = [box for box in faces if (box[2] * box[3]) / img_area <= 0.45]
         chosen = max(valid_faces or list(faces), key=lambda box: box[2] * box[3])
@@ -658,7 +912,6 @@ def _extract_face_profile_from_page(page: Any) -> dict[str, Any] | None:
         if hog_norm > 1e-8:
             hog = hog / hog_norm
 
-        # Lab color histogram on inner 70% face region
         pad_x, pad_y = max(1, int(w * 0.15)), max(1, int(h * 0.15))
         inner_rgb = rgb[y + pad_y:y + h - pad_y, x + pad_x:x + w - pad_x]
         if inner_rgb.size == 0:
@@ -669,7 +922,6 @@ def _extract_face_profile_from_page(page: Any) -> dict[str, Any] | None:
         if hist_norm > 1e-8:
             hist = hist / hist_norm
 
-        # Zero-mean normalized 24x24 patch for facial structure correlation
         patch = cv2.resize(crop_gray, (24, 24)).astype("float32").flatten()
         patch = patch - float(np.mean(patch))
         patch_norm = float(np.linalg.norm(patch))
@@ -681,6 +933,7 @@ def _extract_face_profile_from_page(page: Any) -> dict[str, Any] | None:
         thumb.save(buf, format="JPEG", quality=80)
         preview = "data:image/jpeg;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
         return {
+            "model": "hog",
             "hog": [round(float(v), 5) for v in hog],
             "hist": [round(float(v), 5) for v in hist],
             "patch": [round(float(v), 5) for v in patch],
@@ -695,17 +948,73 @@ def _extract_face_profile(content: bytes, suffix: str) -> dict[str, Any] | None:
     if not pages:
         return None
     cropped, region = _detect_and_crop_document(pages[0])
+    target = _auto_orient_upright(cropped if region.get("detected") else pages[0])
+    profile = _extract_face_profile_from_page(target, try_rotations=True)
+    if profile is not None:
+        return profile
     if region.get("detected"):
-        profile = _extract_face_profile_from_page(cropped)
-        if profile is not None:
-            return profile
-    return _extract_face_profile_from_page(pages[0])
+        return _extract_face_profile_from_page(pages[0], try_rotations=True)
+    return None
+
+
+def _reorient_preview_embedding(face_dict: dict[str, Any] | None) -> list[float] | None:
+    """Re-extract an upright SFace embedding from a stored face_preview thumbnail (e.g. legacy sideways thumbnail)."""
+    if Image is None or not face_dict:
+        return None
+    preview_url = face_dict.get("face_preview") or ""
+    if "," not in preview_url or not preview_url.startswith("data:image/"):
+        return None
+    try:
+        raw = base64.b64decode(preview_url.split(",", 1)[1])
+        thumb = Image.open(io.BytesIO(raw)).convert("RGB")
+        w, h = thumb.size
+        side = max(160, int(max(w, h) * 1.65))
+        canvas = Image.new("RGB", (side, side), (128, 128, 128))
+        canvas.paste(thumb, ((side - w) // 2, (side - h) // 2))
+        prof = _extract_face_profile_from_page(canvas, try_rotations=True)
+        return prof.get("embedding") if prof else None
+    except Exception:
+        return None
+
+
+def _calibrate_sface_cosine(cos: float) -> float:
+    if cos <= 0.0:
+        return 0.0
+    if cos < SFACE_COSINE_MATCH:
+        return round(0.62 * (cos / SFACE_COSINE_MATCH), 3)
+    return round(min(0.999, 0.75 + 0.249 * min(1.0, (cos - SFACE_COSINE_MATCH) / 0.45)), 3)
 
 
 def _compare_face_profiles(first: dict[str, Any] | None, second: dict[str, Any] | None) -> float | None:
     if not first or not second or np is None:
         return None
     try:
+        emb_a = first.get("embedding")
+        emb_b = second.get("embedding")
+        if not emb_a and first.get("face_preview"):
+            emb_a = _reorient_preview_embedding(first)
+        if not emb_b and second.get("face_preview"):
+            emb_b = _reorient_preview_embedding(second)
+        if emb_a and emb_b:
+            va = np.asarray(emb_a, dtype=np.float32)
+            vb = np.asarray(emb_b, dtype=np.float32)
+            if va.size == 0 or va.shape != vb.shape:
+                return None
+            best_cos = float(np.dot(va, vb) / (np.linalg.norm(va) * np.linalg.norm(vb) + 1e-8))
+            if best_cos < SFACE_COSINE_MATCH:
+                alt_b = _reorient_preview_embedding(second) if second.get("face_preview") else None
+                if alt_b:
+                    vb2 = np.asarray(alt_b, dtype=np.float32)
+                    if vb2.shape == va.shape:
+                        best_cos = max(best_cos, float(np.dot(va, vb2) / (np.linalg.norm(va) * np.linalg.norm(vb2) + 1e-8)))
+                if best_cos < SFACE_COSINE_MATCH and first.get("face_preview"):
+                    alt_a = _reorient_preview_embedding(first)
+                    if alt_a:
+                        va2 = np.asarray(alt_a, dtype=np.float32)
+                        if va2.shape == vb.shape:
+                            best_cos = max(best_cos, float(np.dot(va2, vb) / (np.linalg.norm(va2) * np.linalg.norm(vb) + 1e-8)))
+            return _calibrate_sface_cosine(best_cos)
+
         hog_a = np.asarray(first.get("hog") or [], dtype=np.float32)
         hog_b = np.asarray(second.get("hog") or [], dtype=np.float32)
         if hog_a.size == 0 or hog_a.shape != hog_b.shape:
@@ -801,19 +1110,28 @@ def _font_consistency_check(detections: Any, page: Any, doc_type: str = "") -> t
         med_angle = statistics.median(m["angle"] for m in metrics)
         med_sharp = max(10.0, statistics.median(m["sharpness"] for m in metrics))
         med_contrast = max(10.0, statistics.median(m["contrast"] for m in metrics))
-        med_stroke = max(0.04, statistics.median(m["stroke_ratio"] for m in metrics))
-        banner_pattern = re.compile(r"government|india|income\s*tax|unique|identification|republic|aadhaa?r|permanent\s*account", re.I)
+        med_stroke_all = max(0.04, statistics.median(m["stroke_ratio"] for m in metrics))
+        latin_strokes = [m["stroke_ratio"] for m in metrics if not re.search(r"[\u0900-\u097f]", m["text"])]
+        deva_strokes = [m["stroke_ratio"] for m in metrics if re.search(r"[\u0900-\u097f]", m["text"])]
+        med_stroke_latin = max(0.04, statistics.median(latin_strokes)) if len(latin_strokes) >= 2 else med_stroke_all
+        med_stroke_deva = max(0.04, statistics.median(deva_strokes)) if len(deva_strokes) >= 2 else med_stroke_all
+        med_stroke = med_stroke_all
+        banner_pattern = re.compile(r"government|india|income\s*tax|unique|identification|republic|aadhaa?r|permanent\s*account|proof\s*of\s*identity|verification|offline\s*xml|भारत|सरकार|आधार|पहचान|नागरिकता|प्रमाण|आयकर|विभाग|पासपोर्ट|गणराज्य", re.I)
+        vertical_stamp_pattern = re.compile(r"issued|download|generated|aadhaa?r\s*no", re.I)
         anomalies = []
         for m in metrics:
             reasons = []
-            if abs(m["angle"] - med_angle) > 4.5:
+            angle_diff = abs(m["angle"] - med_angle)
+            is_perpendicular_stamp = abs(angle_diff - 90.0) <= 16.0 or (vertical_stamp_pattern.search(m["text"]) and angle_diff > 45.0)
+            if angle_diff > 4.5 and not is_perpendicular_stamp:
                 reasons.append(f"baseline tilt {m['angle']}° vs card median {med_angle:.1f}°")
-            if m["patch_delta"] > 22.0 and not banner_pattern.search(m["text"]):
+            if m["patch_delta"] > 38.0 and not banner_pattern.search(m["text"]):
                 reasons.append(f"background patch shift (ΔLab {m['patch_delta']})")
             if m["sharpness"] > med_sharp * 3.8 and m["contrast"] > med_contrast * 1.45:
                 reasons.append(f"sharpness/ink contrast spike ({m['sharpness']:.0f} vs median {med_sharp:.0f})")
-            if (m["stroke_ratio"] > med_stroke * 2.2 or m["stroke_ratio"] < med_stroke * 0.42) and not banner_pattern.search(m["text"]):
-                reasons.append(f"stroke-weight outlier ({m['stroke_ratio']:.2f} vs median {med_stroke:.2f})")
+            script_med_stroke = med_stroke_deva if re.search(r"[\u0900-\u097f]", m["text"]) else med_stroke_latin
+            if (m["stroke_ratio"] > script_med_stroke * 2.2 or m["stroke_ratio"] < script_med_stroke * 0.42) and not banner_pattern.search(m["text"]):
+                reasons.append(f"stroke-weight outlier ({m['stroke_ratio']:.2f} vs median {script_med_stroke:.2f})")
             if reasons:
                 anomalies.append({"text": m["text"], "reasons": reasons})
 
@@ -1077,7 +1395,11 @@ def _scan_and_verify_qr(pages: list[Any], ocr_pages: list[Any], extracted_fields
     }, findings
 
 
-def _face_check(reference: bytes | None, documents: list[tuple[str, bytes, str]]) -> dict[str, Any]:
+def _face_check(
+    reference: bytes | None,
+    documents: list[tuple[str, bytes, str]],
+    analyzed_docs: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
     if reference is None:
         return {"status": "not_provided", "message": "No live selfie provided."}
     if cv2 is None or np is None or Image is None:
@@ -1087,17 +1409,27 @@ def _face_check(reference: bytes | None, documents: list[tuple[str, bytes, str]]
         if ref_profile is None:
             return {"status": "no_face", "message": "No face was detected in the live selfie / reference image."}
         best = None
-        for filename, content, suffix in documents:
-            doc_profile = _extract_face_profile(content, suffix)
-            if doc_profile is None:
-                continue
-            sim = _compare_face_profiles(ref_profile, doc_profile)
-            if sim is not None and (best is None or sim > best["similarity"]):
-                best = {"filename": filename, "similarity": sim, "doc_face_preview": doc_profile.get("face_preview")}
+        if analyzed_docs is not None:
+            portrait_docs = [doc for doc in analyzed_docs if doc.get("expect_portrait", True)]
+            for doc in portrait_docs:
+                doc_profile = doc.get("face_profile")
+                if doc_profile is None:
+                    continue
+                sim = _compare_face_profiles(ref_profile, doc_profile)
+                if sim is not None and (best is None or sim > best["similarity"]):
+                    best = {"filename": doc["filename"], "similarity": sim, "doc_face_preview": doc_profile.get("face_preview")}
+        else:
+            for filename, content, suffix in documents:
+                doc_profile = _extract_face_profile(content, suffix)
+                if doc_profile is None:
+                    continue
+                sim = _compare_face_profiles(ref_profile, doc_profile)
+                if sim is not None and (best is None or sim > best["similarity"]):
+                    best = {"filename": filename, "similarity": sim, "doc_face_preview": doc_profile.get("face_preview")}
     except Exception as exc:
         return {"status": "unavailable", "message": f"Face comparison could not run: {str(exc)[:160]}"}
     if best is None:
-        return {"status": "no_face", "message": "No face was detected in the submitted document images."}
+        return {"status": "no_face", "message": "No portrait photo was detected on the front/identity document page(s)."}
     score = best["similarity"]
     matched = score >= 0.68
     return {
@@ -1189,7 +1521,8 @@ def analyze_screening(
         kind, confidence = _document_type(text, suffix)
         push("classification", "complete", f"Detected: {kind} ({int(confidence * 100)}%)", filename)
         push("fields", "running", "Extracting labeled identity fields", filename)
-        fields = _extract_fields(text)
+        is_back_side = _is_back_side_document(slot_label, kind, text)
+        fields = _extract_fields(text, is_back_side=is_back_side)
         for field, value in fields.items():
             push("fields", "running", f"Identified {field.replace('_', ' ')}", filename, {field: value})
         push("validation", "running", "Validating official document specs, check digits & typography rules", filename)
@@ -1201,8 +1534,9 @@ def analyze_screening(
         qr_verification, qr_findings = _scan_and_verify_qr(pages, ocr_pages, fields, kind)
         push("qr", "complete" if qr_verification.get("status") != "mismatch" else "warning", qr_verification.get("detail", "QR scan finished"), filename)
 
+        expect_portrait = not is_back_side
         push("integrity", "running", "Checking font consistency, image forensics, and AI metadata", filename)
-        findings = _image_integrity(ocr_pages or pages, suffix)
+        findings = _image_integrity(ocr_pages or pages, suffix, expect_portrait=expect_portrait)
         font_analysis, font_findings = _font_consistency_check(first_page_detections, ocr_pages[0] if ocr_pages else (pages[0] if pages else None), kind)
         findings.extend(font_findings)
         metadata, metadata_findings = _metadata_scan(content, suffix)
@@ -1227,13 +1561,17 @@ def analyze_screening(
             findings.append({"severity": "info", "title": "OCR unavailable", "detail": "Install the OCR dependencies to extract fields; this document was not interpreted."})
         push("integrity", "complete", "Forensic, font, and metadata checks finished", filename)
 
-        face_profile = _extract_face_profile_from_page(ocr_pages[0]) if ocr_pages else (_extract_face_profile_from_page(pages[0]) if pages else None)
-        if face_profile is None and pages:
-            face_profile = _extract_face_profile_from_page(pages[0])
+        if expect_portrait:
+            face_profile = _extract_face_profile_from_page(ocr_pages[0], try_rotations=True) if ocr_pages else (_extract_face_profile_from_page(pages[0], try_rotations=True) if pages else None)
+            if face_profile is None and pages:
+                face_profile = _extract_face_profile_from_page(pages[0], try_rotations=True)
+        else:
+            face_profile = None
 
         results.append({
             "filename": filename,
             "slot_label": slot_label,
+            "expect_portrait": expect_portrait,
             "document_type": kind,
             "type_confidence": confidence,
             "ocr_status": ocr_status,
@@ -1263,9 +1601,103 @@ def analyze_screening(
     def _clean_val(v: str | None) -> str:
         return re.sub(r"\W", "", v or "").casefold()
 
+    def _fields_equivalent(field: str, old_val: str, new_val: str) -> bool:
+        ca, cb = _clean_val(old_val), _clean_val(new_val)
+        if ca == cb:
+            return True
+        if field == "address":
+            if _text_similarity(old_val, new_val) >= 0.70:
+                return True
+            left = set(re.findall(r"[a-z0-9]+", old_val.casefold()))
+            right = set(re.findall(r"[a-z0-9]+", new_val.casefold()))
+            if min(len(left), len(right)) >= 4 and (len(left & right) / min(len(left), len(right))) >= 0.72:
+                return True
+            return False
+        if field == "name" and min(len(ca), len(cb)) >= 6:
+            return SequenceMatcher(None, ca, cb).ratio() >= 0.85
+        return False
+
+    def _evaluate_genuine_id_qualification(doc_item: dict[str, Any]) -> dict[str, Any]:
+        """Verify whether a document passes every official checksum, validity, and forensic check."""
+        doc_type = doc_item.get("document_type") or ""
+        fields = doc_item.get("extracted_fields") or {}
+        text = doc_item.get("text_preview") or ""
+        slot_lbl = doc_item.get("slot_label") or ""
+        is_back = not doc_item.get("expect_portrait", True) or "back" in slot_lbl.lower()
+
+        validations = doc_item.get("field_validation")
+        if not validations:
+            validations, spec_f = validate_document_specs(doc_type, fields, text, [], slot_lbl)
+        else:
+            spec_f = []
+
+        checks_passed: list[str] = []
+        checks_failed: list[str] = []
+        has_valid_id = False
+        for v in validations or []:
+            fname = str(v.get("field") or "").replace("_", " ").strip()
+            vstatus = str(v.get("status") or "")
+            if vstatus == "format_valid":
+                checks_passed.append(f"{fname} valid")
+                if v.get("field") in {"document_number", "icao_mrz_checksum", "virtual_id"}:
+                    has_valid_id = True
+            elif vstatus in {"review", "invalid_format", "expired"}:
+                checks_failed.append(f"{fname} ({vstatus.replace('_', ' ')})")
+
+        if not is_back and not fields.get("document_number") and not any(v.get("field") == "icao_mrz_checksum" and v.get("status") == "format_valid" for v in (validations or [])):
+            checks_failed.append("missing verified document number")
+        elif not is_back and doc_type in {"Aadhaar Card", "PAN Card", "Driving Licence", "Passport"} and not has_valid_id:
+            checks_failed.append("unverified ID checksum/format")
+
+        if not is_back and doc_type in {"Aadhaar Card", "PAN Card", "Passport", "Driving Licence"} and not fields.get("date_of_birth"):
+            checks_failed.append("missing date of birth")
+        if not is_back and doc_type == "Aadhaar Card" and not fields.get("name"):
+            checks_failed.append("missing holder name")
+
+        font_info = doc_item.get("font_analysis") or {}
+        if font_info.get("status") == "inconsistent":
+            checks_failed.append("inconsistent font/text patching")
+        elif font_info.get("status") == "consistent":
+            checks_passed.append("font consistency passed")
+
+        qr_info = doc_item.get("qr_verification") or {}
+        qr_verified = False
+        if qr_info.get("status") == "mismatch":
+            checks_failed.append("QR payload conflicts with OCR")
+        elif qr_info.get("found") and qr_info.get("status") in {"verified", "decoded", "matched"}:
+            checks_passed.append("QR payload consistent")
+            qr_verified = True
+
+        history_alert_prefixes = (
+            "Same photo detected",
+            "Same identity details",
+            "Same ID number",
+            "Recognized fields changed",
+        )
+        for f in list(doc_item.get("findings") or []) + list(spec_f):
+            if f.get("severity") == "review":
+                ftitle = str(f.get("title") or "integrity warning")
+                if not ftitle.startswith(history_alert_prefixes) and ftitle not in checks_failed:
+                    checks_failed.append(ftitle)
+
+        qualified = (len(checks_failed) == 0) and (len(checks_passed) >= 1) and (has_valid_id or is_back)
+        return {
+            "qualified": qualified,
+            "checks_passed": checks_passed,
+            "checks_failed": checks_failed,
+            "qr_verified": qr_verified,
+        }
+
+    selfie_preview_check = _face_check(reference_face, documents, analyzed_docs=results) if reference_face is not None else {"status": "not_provided"}
+
     for document in results:
         current_hash = document.get("visual_hash")
         current_face = document.get("face_profile")
+        current_qual = _evaluate_genuine_id_qualification(document)
+        curr_selfie_ok = (
+            selfie_preview_check.get("status") == "heuristic_match"
+            and selfie_preview_check.get("filename") == document["filename"]
+        )
         candidates = []
         seen_history_keys = set()
         for previous in previous_documents:
@@ -1276,31 +1708,45 @@ def analyze_screening(
             text_similarity = _text_similarity(document.get("text_preview", ""), previous.get("text_preview", ""))
             face_similarity = _compare_face_profiles(current_face, previous_face)
 
+            prev_is_back = not previous.get("expect_portrait", True) or "back" in str(previous.get("slot_label") or "").lower()
             previous_fields = dict(previous.get("extracted_fields") or {})
-            previous_fields.update(_extract_fields(previous.get("text_preview", "")))
+            previous_fields.update(_extract_fields(previous.get("text_preview", ""), is_back_side=prev_is_back))
 
-            # Compare core identity fields
+            # Compare core identity fields (tolerating minor OCR variance on reuploaded cards)
             field_comparisons = []
+            field_status_map: dict[str, str] = {}
             for field in compare_fields:
                 old_value = previous_fields.get(field)
                 new_value = document["extracted_fields"].get(field)
                 if old_value and new_value:
-                    fstatus = "same" if _clean_val(old_value) == _clean_val(new_value) else "changed"
+                    fstatus = "same" if _fields_equivalent(field, old_value, new_value) else "changed"
                 elif old_value:
                     fstatus = "not_extracted"
                 elif new_value:
                     fstatus = "newly_extracted"
                 else:
                     continue
+                field_status_map[field] = fstatus
                 field_comparisons.append({"field": field, "previous": old_value, "current": new_value, "status": fstatus})
 
-            changed = [item for item in field_comparisons if item["status"] == "changed"]
-            core_changed = [item for item in changed if item["field"] in {"name", "date_of_birth", "document_number"}]
-            same_id_number = bool(
-                document["extracted_fields"].get("document_number")
-                and previous_fields.get("document_number")
-                and _clean_val(document["extracted_fields"]["document_number"]) == _clean_val(previous_fields["document_number"])
+            prev_type = (previous.get("document_type") or "").casefold()
+            curr_type = (document.get("document_type") or "").casefold()
+            same_doc_type = (
+                not prev_type
+                or not curr_type
+                or prev_type == curr_type
+                or prev_type in {"image document", "pdf document", "identity card"}
+                or curr_type in {"image document", "pdf document", "identity card"}
             )
+            core_fields = {"name", "date_of_birth", "document_number"} if same_doc_type else {"name", "date_of_birth"}
+            changed = [item for item in field_comparisons if item["status"] == "changed"]
+            core_changed = [item for item in changed if item["field"] in core_fields]
+
+            same_id_number = field_status_map.get("document_number") == "same" or field_status_map.get("virtual_id") == "same"
+            same_name = field_status_map.get("name") == "same"
+            same_dob = field_status_map.get("date_of_birth") == "same"
+            same_identity_details = same_id_number or (same_name and same_dob)
+
             same_face_match = face_similarity is not None and face_similarity >= 0.75
             diff_face_match = face_similarity is not None and face_similarity < 0.62
 
@@ -1308,7 +1754,7 @@ def analyze_screening(
             text_threshold = 0.25 if same_filename else 0.42
             visual_match = exact_match or (visual_similarity >= 0.80 and text_similarity >= text_threshold)
 
-            if not (visual_match or same_face_match or same_id_number):
+            if not (visual_match or same_face_match or same_identity_details):
                 continue
 
             hist_key = (previous.get("screening_id", ""), previous.get("filename", ""))
@@ -1319,22 +1765,64 @@ def analyze_screening(
             if same_face_match and core_changed:
                 match_status = "same_face_different_details"
                 match_method = "face photo & identity cross-check"
-            elif same_id_number and diff_face_match:
+            elif same_identity_details and diff_face_match:
                 match_status = "same_id_different_face"
-                match_method = "document number & photo cross-check"
+                match_method = "identity details & photo cross-check"
+            elif same_face_match or exact_match or (same_identity_details and not core_changed and not changed):
+                match_status = "same_identity_reupload"
+                match_method = "face photo & identity match"
             elif changed:
                 match_status = "fields_changed"
                 match_method = "exact file" if exact_match else "visual and OCR similarity"
-            elif same_face_match:
-                match_status = "same_identity_reupload"
-                match_method = "face photo & identity match"
             else:
                 match_status = "similar_prior_upload"
                 match_method = "exact file" if exact_match else "visual and OCR similarity"
 
+            prev_eval_item = dict(previous)
+            prev_eval_item["extracted_fields"] = previous_fields
+            prev_qual = _evaluate_genuine_id_qualification(prev_eval_item)
+            curr_ok = current_qual["qualified"]
+            prev_ok = prev_qual["qualified"]
+            prev_id_short = str(previous.get("screening_id", ""))[:8]
+            prev_fname = str(previous.get("filename", "Previous document"))
+
+            if match_status == "same_identity_reupload":
+                if curr_ok and prev_ok:
+                    g_winner, g_tag = "both", "Genuine ID (Verified Match)"
+                    g_summary = f"Both '{document['filename']}' and matched record {prev_id_short} pass all official checksum (e.g. Verhoeff D5), date validity, and integrity checks."
+                elif prev_ok:
+                    g_winner, g_tag = "previous", f"Genuine ID: Record {prev_id_short}"
+                    g_summary = f"Matched record {prev_id_short} ('{prev_fname}') qualifies as Genuine ID ({', '.join(prev_qual['checks_passed'][:3])}); current upload failed: {', '.join(current_qual['checks_failed'][:3])}."
+                elif curr_ok:
+                    g_winner, g_tag = "current", f"Genuine ID: {document['filename']}"
+                    g_summary = f"Current upload '{document['filename']}' qualifies as Genuine ID ({', '.join(current_qual['checks_passed'][:3])}); previous record {prev_id_short} failed: {', '.join(prev_qual['checks_failed'][:3])}."
+                else:
+                    g_winner, g_tag = "neither", "Neither Qualified as Genuine ID"
+                    g_summary = f"Neither side passed all official checks. Current failed: {', '.join(current_qual['checks_failed'][:2]) or 'incomplete data'}; Previous failed: {', '.join(prev_qual['checks_failed'][:2]) or 'incomplete data'}."
+            else:
+                if prev_ok and not curr_ok:
+                    g_winner, g_tag = "previous", f"Genuine ID: Record {prev_id_short}"
+                    g_summary = f"Matched record {prev_id_short} ('{prev_fname}') qualifies as Genuine ID (passed: {', '.join(prev_qual['checks_passed'][:3])}), while current upload failed: {', '.join(current_qual['checks_failed'][:3])}."
+                elif curr_ok and not prev_ok:
+                    g_winner, g_tag = "current", f"Genuine ID: {document['filename']}"
+                    g_summary = f"Current upload '{document['filename']}' qualifies as Genuine ID (passed: {', '.join(current_qual['checks_passed'][:3])}), while matched record {prev_id_short} failed: {', '.join(prev_qual['checks_failed'][:3])}."
+                elif curr_ok and prev_ok:
+                    if (current_qual["qr_verified"] and not prev_qual["qr_verified"]) or (curr_selfie_ok and not prev_qual["qr_verified"]):
+                        g_winner, g_tag = "current", f"Genuine ID: {document['filename']}"
+                        g_summary = f"Both pass structural checksums, and current upload '{document['filename']}' is additionally backed by QR/live-selfie verification."
+                    elif prev_qual["qr_verified"] and not current_qual["qr_verified"]:
+                        g_winner, g_tag = "previous", f"Genuine ID: Record {prev_id_short}"
+                        g_summary = f"Both pass structural checksums, and matched record {prev_id_short} is backed by QR payload verification."
+                    else:
+                        g_winner, g_tag = "tie", "Both Pass Checksums — Manual Review Needed"
+                        g_summary = f"Both '{document['filename']}' and record {prev_id_short} pass official format/checksum checks despite conflicting identity signals; verify original physical cards manually."
+                else:
+                    g_winner, g_tag = "neither", "Neither Qualified as Genuine ID"
+                    g_summary = f"Neither upload qualifies as Genuine ID. Current failed: {', '.join(current_qual['checks_failed'][:2]) or 'incomplete checks'}; Previous failed: {', '.join(prev_qual['checks_failed'][:2]) or 'incomplete checks'}."
+
             candidates.append({
                 "filename": document["filename"],
-                "previous_filename": previous.get("filename", "Previous document"),
+                "previous_filename": prev_fname,
                 "previous_screening_id": previous.get("screening_id", ""),
                 "previous_created_at": previous.get("created_at", ""),
                 "visual_similarity": round(visual_similarity, 3),
@@ -1345,6 +1833,17 @@ def analyze_screening(
                 "match_method": match_method,
                 "status": match_status,
                 "field_comparisons": field_comparisons,
+                "genuine_assessment": {
+                    "winner": g_winner,
+                    "tag": g_tag,
+                    "summary": g_summary,
+                    "current_qualified": curr_ok,
+                    "previous_qualified": prev_ok,
+                    "current_passed": current_qual["checks_passed"],
+                    "current_failed": current_qual["checks_failed"],
+                    "previous_passed": prev_qual["checks_passed"],
+                    "previous_failed": prev_qual["checks_failed"],
+                },
             })
 
         candidates.sort(
@@ -1374,11 +1873,11 @@ def analyze_screening(
                 break
             elif m["status"] == "same_id_different_face":
                 msg = (
-                    f"Document number matches previous upload '{m['previous_filename']}' (Screening {m['previous_screening_id'][:8]}), "
-                    f"but the portrait photo differs (similarity {int((m['face_similarity'] or 0) * 100)}%). Possible photo replacement."
+                    f"Identity details match previous upload '{m['previous_filename']}' (Screening {m['previous_screening_id'][:8]}), "
+                    f"but the portrait photo belongs to a different person (similarity {int((m['face_similarity'] or 0) * 100)}%). Strong indicator of photo replacement fraud."
                 )
-                document["findings"].append({"severity": "review", "title": "Same ID number with a different face photo", "detail": msg})
-                photo_identity_alerts.append({"severity": "high", "title": "Same ID number, different photo", "detail": msg})
+                document["findings"].append({"severity": "review", "title": "Same identity details with a different face photo", "detail": msg})
+                photo_identity_alerts.append({"severity": "high", "title": "Same details, different photo", "detail": msg})
                 break
 
         if not any(m["status"] in {"same_face_different_details", "same_id_different_face"} for m in matches):
@@ -1433,8 +1932,8 @@ def analyze_screening(
             })
     push("consistency", "complete", "Cross-document comparison finished")
 
-    push("face", "running", "Checking optional live selfie against document photo")
-    face = _face_check(reference_face, documents)
+    push("face", "running", "Checking optional live selfie against front/portrait document photo")
+    face = selfie_preview_check if reference_face is not None else _face_check(reference_face, documents, analyzed_docs=results)
     push("face", "complete", face.get("message", "Face check finished"))
 
     # Weighted, transparent risk scoring
@@ -1447,7 +1946,10 @@ def analyze_screening(
             title = finding["title"]
             pts = 20
             severity_tag = "medium"
-            if any(k in title for k in ("Same photo", "Same ID number", "QR code data conflicts", "MRZ check-digit failure", "surname mismatch", "Portrait photo noise mismatch", "Impossible age")):
+            if any(k in title for k in ("Same photo detected with different identity details", "Same identity details with a different face photo", "Same ID number with a different face photo")):
+                pts = 60
+                severity_tag = "high"
+            elif any(k in title for k in ("QR code data conflicts", "MRZ check-digit failure", "surname mismatch", "Portrait photo noise mismatch", "Impossible age")):
                 pts = 40
                 severity_tag = "high"
             elif any(k in title for k in ("Font", "Checksum", "appears to be", "Localized JPEG tampering", "hallucinated", "Garbled")):
@@ -1464,7 +1966,8 @@ def analyze_screening(
 
     for check in consistency:
         if check["status"] == "mismatch":
-            pts = 30 if check["field"] == "document_face" else 25
+            same_details_across_docs = any(c["field"] in {"name", "date_of_birth"} and c["status"] == "consistent" for c in consistency)
+            pts = (60 if same_details_across_docs else 35) if check["field"] == "document_face" else 25
             score_points += pts
             risk_reasons_detailed.append({
                 "title": f"Cross-document {check['field'].replace('_', ' ')} mismatch",
@@ -1505,6 +2008,56 @@ def analyze_screening(
     if not risk_reasons:
         risk_reasons = ["All automated checks passed with zero tampering, font, checksum, or cross-upload mismatch flags."]
 
+    # Surface a top-level Genuine ID callout ONLY when a matching/conflicting candidate positively qualifies
+    # all official checksum (Verhoeff D5, PAN, MRZ, DL), detail validity, and forensic integrity checks.
+    genuine_id_notice = None
+    qualified_matches = [
+        m for m in historical_comparisons
+        if (m.get("genuine_assessment") or {}).get("winner") in {"current", "both", "previous"}
+    ]
+    if qualified_matches:
+        priority_rank = {"current": 0, "both": 1, "previous": 2}
+        chosen_m = min(
+            qualified_matches,
+            key=lambda m: (
+                priority_rank.get(m["genuine_assessment"]["winner"], 9),
+                0 if m.get("face_similarity") is not None else 1,
+            ),
+        )
+        ga = chosen_m["genuine_assessment"]
+        w = ga["winner"]
+        prev_short = str(chosen_m.get("previous_screening_id") or "")[:8]
+        if w == "current":
+            passed_str = ", ".join(ga.get("current_passed") or ["all official checks"])
+            failed_str = ", ".join(ga.get("previous_failed") or ["official validation"])
+            detail_msg = (
+                f"Even though this screening flagged a conflict with record {prev_short} ('{chosen_m['previous_filename']}'), "
+                f"this uploaded ID ('{chosen_m['filename']}') passes all official checks ({passed_str}) and qualifies as a Genuine ID. "
+                f"Conflicting record {prev_short} failed: {failed_str}."
+            )
+            if face.get("status") == "heuristic_mismatch":
+                detail_msg += " (Note: live selfie check did not match this card's portrait.)"
+            genuine_id_notice = {
+                "badge": "GENUINE ID VERIFIED",
+                "scope": "current",
+                "title": f"This uploaded ID ('{chosen_m['filename']}') is a Genuine ID",
+                "detail": detail_msg,
+            }
+        elif w == "both" and verdict == "Genuine":
+            genuine_id_notice = {
+                "badge": "GENUINE ID VERIFIED",
+                "scope": "both",
+                "title": f"Verified Genuine ID — matches authentic record {prev_short}",
+                "detail": ga["summary"],
+            }
+        elif w == "previous":
+            genuine_id_notice = {
+                "badge": "GENUINE ID IDENTIFIED ON FILE",
+                "scope": "previous",
+                "title": f"Previous matched record {prev_short} ('{chosen_m['previous_filename']}') is the Genuine ID",
+                "detail": ga["summary"],
+            }
+
     push("report", "running", "Assembling explainable screening report")
     reference_comparisons = []
     for field, expected in (reference_details or {}).items():
@@ -1525,6 +2078,7 @@ def analyze_screening(
         "risk_score": score,
         "risk_reasons": risk_reasons,
         "risk_reasons_detailed": risk_reasons_detailed,
+        "genuine_id_notice": genuine_id_notice,
         "photo_identity_alerts": photo_identity_alerts,
         "score_label": "Weighted risk score (0–100 · Genuine / Suspicious / Fake)",
         "documents": results,

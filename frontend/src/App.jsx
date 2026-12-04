@@ -281,6 +281,13 @@ function InteractiveReport({ report, onDownloadPdf, onDownloadJson, pdfBusy }) {
         <span>✓</span>
         <p>{report.risk_reasons?.[0] || "All automated checks passed cleanly without tampering, font, checksum, or photo-mismatch warnings."}</p>
       </div>}
+      {report.genuine_id_notice && <div className={`genuine-top-callout scope-${report.genuine_id_notice.scope}`}>
+        <div className="genuine-top-callout-head">
+          <span className="genuine-id-badge ok">✓ {report.genuine_id_notice.badge}</span>
+          <strong>{report.genuine_id_notice.title}</strong>
+        </div>
+        <p>{report.genuine_id_notice.detail}</p>
+      </div>}
     </div>
 
     <div className="report-tabs" role="tablist" aria-label="Report details sections">
@@ -334,11 +341,23 @@ function InteractiveReport({ report, onDownloadPdf, onDownloadJson, pdfBusy }) {
         <h4>Automatic Photo &amp; Identity Cross-Check</h4>
         <p className="muted">TraceX automatically compares portrait faces and identity fields against {report.historical_document_count || 0} indexed record(s) to detect reused photos with altered details.</p>
         {report.historical_comparisons?.length ? <div className="history-match-grid">
-          {report.historical_comparisons.map((match, idx) => <div className={`historical-match ${match.status}`} key={`${match.previous_screening_id}-${idx}`}>
+          {report.historical_comparisons.map((match, idx) => {
+            const ga = match.genuine_assessment;
+            const currIsGenuine = ga && (ga.winner === "current" || ga.winner === "both");
+            const prevIsGenuine = ga && (ga.winner === "previous" || ga.winner === "both");
+            return <div className={`historical-match ${match.status}`} key={`${match.previous_screening_id}-${idx}`}>
             <div className="historical-match-heading">
               <div className="face-pair-thumbs">
-                {match.current_face_preview && <figure><img src={match.current_face_preview} alt="Current upload face"/><figcaption>Current</figcaption></figure>}
-                {match.previous_face_preview && <figure><img src={match.previous_face_preview} alt="Previous upload face"/><figcaption>Matched</figcaption></figure>}
+                {match.current_face_preview && <figure>
+                  <img src={match.current_face_preview} alt="Current upload face"/>
+                  <figcaption>Current</figcaption>
+                  {currIsGenuine && <span className="thumb-genuine-tag">GENUINE ID</span>}
+                </figure>}
+                {match.previous_face_preview && <figure>
+                  <img src={match.previous_face_preview} alt="Previous upload face"/>
+                  <figcaption>Matched</figcaption>
+                  {prevIsGenuine && <span className="thumb-genuine-tag">GENUINE ID</span>}
+                </figure>}
               </div>
               <span>
                 <strong>{match.filename} vs {match.previous_filename}</strong>
@@ -347,6 +366,15 @@ function InteractiveReport({ report, onDownloadPdf, onDownloadJson, pdfBusy }) {
               </span>
               <b className={match.status}>{match.status.replaceAll("_", " ")}</b>
             </div>
+            {ga && <div className={`genuine-id-panel winner-${ga.winner}`}>
+              <div className="genuine-id-head">
+                <span className={`genuine-id-badge ${ga.winner === "neither" ? "bad" : ga.winner === "tie" ? "warn" : "ok"}`}>
+                  {ga.winner === "neither" ? "✕" : ga.winner === "tie" ? "⚠" : "✓"} {ga.tag}
+                </span>
+                <small>Checksum (Verhoeff / PAN / MRZ / DL) &amp; Integrity Audit</small>
+              </div>
+              <p>{ga.summary}</p>
+            </div>}
             {match.field_comparisons?.length > 0 && <div className="historical-fields">
               {match.field_comparisons.map(item => <div className="historical-field-row" key={item.field}>
                 <span>{item.field.replaceAll("_", " ")}</span>
@@ -354,7 +382,8 @@ function InteractiveReport({ report, onDownloadPdf, onDownloadJson, pdfBusy }) {
                 <b className={item.status}>{item.status.replaceAll("_", " ")}</b>
               </div>)}
             </div>}
-          </div>)}
+          </div>;
+          })}
         </div> : <div className="empty-tab-box">Checked {report.historical_document_count || 0} indexed record(s): no matching portrait face or duplicate document template was found.</div>}
       </div>
 
